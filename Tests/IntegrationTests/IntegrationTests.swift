@@ -52,7 +52,7 @@ final class IntegrationTests: XCTestCase {
         process.arguments = args
         process.environment = [
             "PATH": "/usr/bin:/bin",
-            "LDAPNOINIT": "1"
+            "HOME": NSTemporaryDirectory()
         ]
 
         let stdoutPipe = Pipe()

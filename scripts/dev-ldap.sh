@@ -13,8 +13,8 @@ LDAPS_PORT="${LDAPS_PORT:-3636}"
 BASE_DN="dc=example,dc=com"
 BIND_DN="cn=admin,${BASE_DN}"
 ADMIN_PASSWORD="${LDAP_TEST_PASSWORD:-admin}"
-LDAP_URL="ldap://localhost:${LDAP_PORT}"
-LDAPS_URL="ldaps://localhost:${LDAPS_PORT}"
+LDAP_URL="ldap://127.0.0.1:${LDAP_PORT}"
+LDAPS_URL="ldaps://127.0.0.1:${LDAPS_PORT}"
 
 ACTION="${1:-start}"
 
@@ -103,6 +103,63 @@ seed_directory() {
     echo "Verified seed tree: ou=People (${people_count} entries), ou=Groups (${groups_count} entries), ou=Bulk (${bulk_count} entries)."
 }
 
+generate_tls_certs() {
+    local cert_dir="$1"
+    mkdir -p "$cert_dir"
+
+    cat > "$cert_dir/ca.cnf" <<'EOF'
+[req]
+distinguished_name = dn
+x509_extensions = v3_ca
+prompt = no
+
+[dn]
+O = Example Inc.
+CN = LDAPeek Local Test CA
+
+[v3_ca]
+subjectKeyIdentifier = hash
+authorityKeyIdentifier = keyid:always,issuer
+basicConstraints = critical, CA:true
+keyUsage = critical, keyCertSign, cRLSign
+EOF
+
+    cat > "$cert_dir/server.cnf" <<'EOF'
+[req]
+distinguished_name = dn
+prompt = no
+
+[dn]
+O = Example Inc.
+CN = 127.0.0.1
+EOF
+
+    cat > "$cert_dir/server_ext.cnf" <<'EOF'
+basicConstraints = critical, CA:false
+keyUsage = critical, digitalSignature, keyEncipherment
+extendedKeyUsage = serverAuth
+subjectAltName = DNS:localhost, IP:127.0.0.1
+EOF
+
+    openssl req -x509 -newkey rsa:2048 -nodes -sha256 -days 365 \
+        -keyout "$cert_dir/ca.key" \
+        -out "$cert_dir/ca.crt" \
+        -config "$cert_dir/ca.cnf" >/dev/null 2>&1
+
+    openssl req -newkey rsa:2048 -nodes -sha256 \
+        -keyout "$cert_dir/ldap.key" \
+        -out "$cert_dir/ldap.csr" \
+        -config "$cert_dir/server.cnf" >/dev/null 2>&1
+
+    openssl x509 -req -sha256 -days 365 \
+        -in "$cert_dir/ldap.csr" \
+        -CA "$cert_dir/ca.crt" \
+        -CAkey "$cert_dir/ca.key" \
+        -CAcreateserial \
+        -out "$cert_dir/ldap.crt" \
+        -extfile "$cert_dir/server_ext.cnf" >/dev/null 2>&1
+}
+
 start_server() {
     require_docker
     require_ldap_tools
@@ -128,14 +185,22 @@ LDAP_TLS_VERIFY_CLIENT=never
 EOF
         chmod 600 "$env_file"
 
+        local cert_dir="$SECRET_DIR/certs"
+        generate_tls_certs "$cert_dir"
+
         echo "Starting ${IMAGE} as ${CONTAINER_NAME}..."
-        docker run -d \
+        docker create \
             --name "$CONTAINER_NAME" \
             --hostname localhost \
             -p "${BIND_HOST}:${LDAP_PORT}:389" \
             -p "${BIND_HOST}:${LDAPS_PORT}:636" \
             --env-file "$env_file" \
-            "$IMAGE" >/dev/null
+            "$IMAGE" --copy-service >/dev/null
+
+        docker cp "$cert_dir/ca.crt" "${CONTAINER_NAME}:/container/service/slapd/assets/certs/ca.crt"
+        docker cp "$cert_dir/ldap.crt" "${CONTAINER_NAME}:/container/service/slapd/assets/certs/ldap.crt"
+        docker cp "$cert_dir/ldap.key" "${CONTAINER_NAME}:/container/service/slapd/assets/certs/ldap.key"
+        docker start "$CONTAINER_NAME" >/dev/null
     fi
 
     wait_for_ldap

@@ -1,0 +1,90 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  macos:
+    name: macOS Build & Bundle
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Swift version
+        run: swift --version
+
+      - name: Build
+        run: swift build
+
+      - name: Unit tests
+        run: swift test --skip IntegrationTests
+
+      - name: Bundle app
+        run: ./scripts/bundle.sh
+
+      - name: Upload LDAPeek.zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: LDAPeek.zip
+          path: LDAPeek.zip
+          if-no-files-found: error
+
+  integration:
+    name: Linux Integration Tests
+    runs-on: ubuntu-latest
+    container:
+      image: swift:6.0-noble
+    services:
+      openldap:
+        image: osixia/openldap:1.5.0
+        env:
+          LDAP_ORGANISATION: "Example Inc."
+          LDAP_DOMAIN: "example.com"
+          LDAP_ADMIN_PASSWORD: "admin"
+          LDAP_TLS: "false"
+        options: --ulimit nofile=1024:4096
+    env:
+      LDAP_TEST_URL: ldap://openldap:389
+      LDAP_TEST_BIND_DN: cn=admin,dc=example,dc=com
+      LDAP_TEST_PASSWORD: admin
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install OpenLDAP client tools
+        run: apt-get update && apt-get install -y ldap-utils
+
+      - name: Wait for OpenLDAP and load seed LDIF
+        run: |
+          set -euo pipefail
+          ready=0
+          for _ in $(seq 1 60); do
+            if ldapsearch -H "$LDAP_TEST_URL" -x -LLL -o nettimeout=3 -b "" -s base "(objectClass=*)" namingContexts >/dev/null 2>&1; then
+              ready=$((ready + 1))
+              if [ "$ready" -ge 2 ]; then
+                break
+              fi
+            else
+              ready=0
+            fi
+            sleep 1
+          done
+          if [ "$ready" -lt 2 ]; then
+            echo "Error: OpenLDAP service did not become ready" >&2
+            exit 1
+          fi
+
+          umask 077
+          secret_dir="$(mktemp -d)"
+          chmod 700 "$secret_dir"
+          trap 'rm -rf "$secret_dir"' EXIT
+          pw_file="$secret_dir/pw"
+          printf '%s' "$LDAP_TEST_PASSWORD" > "$pw_file"
+          chmod 600 "$pw_file"
+
+          ldapmodify -a -H "$LDAP_TEST_URL" -x -D "$LDAP_TEST_BIND_DN" -y "$pw_file" -f fixtures/seed.ldif >/dev/null
+
+      - name: Run integration tests
+        run: swift test --filter IntegrationTests

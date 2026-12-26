@@ -1,0 +1,26 @@
+# Swift and Xcode
+.build/
+.swiftpm/
+DerivedData/
+xcuserdata/
+*.xcuserstate
+*.dSYM/
+
+# Built app
+*.app
+*.zip
+*.dmg
+
+# macOS
+.DS_Store
+
+# Never commit real directory data, profiles or secrets
+/profiles*.json
+*.ldif
+!fixtures/**/*.ldif
+!Tests/**/Fixtures/**/*.ldif
+.env
+.env.*
+
+# Other tooling
+node_modules/

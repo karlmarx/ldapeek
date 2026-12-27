@@ -328,6 +328,10 @@ jobs:
           BEFORE_LDAPS_ERR="$KC_ERR"
 
           echo "[tool-check] Step 4b: adding temporary CA (${CA_SHA1}) to System.keychain as trustRoot..."
+          if sudo test -f "$ADMIN_PLIST"; then
+            ADMIN_PLIST_EXISTED=1
+            sudo cp -p "$ADMIN_PLIST" "$ADMIN_PLIST_BAK"
+          fi
           run_with_timeout 25 sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain "$CA_FILE"
           KEYCHAIN_CA_INSTALLED=1
 
@@ -340,14 +344,30 @@ jobs:
           AFTER_LDAPS_EXIT=$KC_EXIT
           AFTER_LDAPS_ERR="$KC_ERR"
 
+          set +e
+          env -i \
+            PATH=/usr/bin:/bin \
+            HOME="$WORK_DIR" \
+            USER=ldapeek-check \
+            LDAPNOINIT=1 \
+            LDAPTLS_REQCERT=demand \
+            /usr/bin/ldapsearch -H "$LDAP_TEST_URL" -ZZ -x -LLL -b "" -s base "(objectClass=*)" namingContexts </dev/null >/dev/null 2>"$WORK_DIR/kc_noinit.err"
+          AFTER_NOINIT_STARTTLS_EXIT=$?
+          set -e
+          AFTER_NOINIT_STARTTLS_ERR="$(one_line < "$WORK_DIR/kc_noinit.err")"
+
           echo "[tool-check] Step 4d: removing temporary CA and trust settings from System.keychain..."
-          run_with_timeout 25 sudo security delete-certificate -Z "$CA_SHA1" -t /Library/Keychains/System.keychain
+          restore_system_keychain
           KEYCHAIN_CA_INSTALLED=0
 
-          # Verify removal took effect
+          # Verify removal took effect (both over StartTLS and LDAPS)
           run_no_ca "$LDAP_TEST_URL" -ZZ
           REMOVED_STARTTLS_EXIT=$KC_EXIT
           REMOVED_STARTTLS_ERR="$KC_ERR"
+
+          run_no_ca "$LDAPS_TEST_URL"
+          REMOVED_LDAPS_EXIT=$KC_EXIT
+          REMOVED_LDAPS_ERR="$KC_ERR"
 
           # Inspect whether LDAPTLS_CACERT succeeded in check-tools.sh report
           CACERT_STARTTLS_OK=0
@@ -372,7 +392,7 @@ jobs:
           if [[ "$KEYCHAIN_WORKS" == "yes" && "$CACERT_WORKS" == "yes" ]]; then
             TRUST_CONCLUSION="Both macOS System Keychain trust and \`LDAPTLS_CACERT\` work with Apple's \`/usr/bin/ldapsearch\` over StartTLS and LDAPS."
           elif [[ "$KEYCHAIN_WORKS" == "yes" && "$CACERT_WORKS" == "no" ]]; then
-            TRUST_CONCLUSION="macOS System Keychain trust works over StartTLS and LDAPS, while \`LDAPTLS_CACERT\` does NOT work on its own."
+            TRUST_CONCLUSION="macOS System Keychain trust works over StartTLS and LDAPS, while \`LDAPTLS_CACERT\` (PEM file path) does NOT work on Apple's build."
           elif [[ "$KEYCHAIN_WORKS" == "no" && "$CACERT_WORKS" == "yes" ]]; then
             TRUST_CONCLUSION="\`LDAPTLS_CACERT\` works over StartTLS and LDAPS, while adding the CA to the macOS System Keychain did NOT make \`/usr/bin/ldapsearch\` trust it."
           else
@@ -385,13 +405,15 @@ jobs:
 
           All rows below ran \`/usr/bin/ldapsearch\` with \`LDAPTLS_REQCERT=demand\` and **no** \`LDAPTLS_CACERT\`:
 
-          | Step | Protocol | System Keychain State | Exit Code | stderr |
-          | --- | --- | --- | --- | --- |
-          | 4a (before trust) | StartTLS (\`-ZZ\`) | Temporary CA not in Keychain | ${BEFORE_STARTTLS_EXIT} | \`${BEFORE_STARTTLS_ERR:-none}\` |
-          | 4a (before trust) | LDAPS (\`ldaps://\`) | Temporary CA not in Keychain | ${BEFORE_LDAPS_EXIT} | \`${BEFORE_LDAPS_ERR:-none}\` |
-          | 4c (after trust) | StartTLS (\`-ZZ\`) | Temporary CA added as \`trustRoot\` in \`System.keychain\` | ${AFTER_STARTTLS_EXIT} | \`${AFTER_STARTTLS_ERR:-none}\` |
-          | 4c (after trust) | LDAPS (\`ldaps://\`) | Temporary CA added as \`trustRoot\` in \`System.keychain\` | ${AFTER_LDAPS_EXIT} | \`${AFTER_LDAPS_ERR:-none}\` |
-          | 4d (after removal) | StartTLS (\`-ZZ\`) | Temporary CA removed from \`System.keychain\` | ${REMOVED_STARTTLS_EXIT} | \`${REMOVED_STARTTLS_ERR:-none}\` |
+          | Step | Protocol | \`LDAPNOINIT\` | System Keychain State | Exit Code | stderr |
+          | --- | --- | --- | --- | --- | --- |
+          | 4a (before trust) | StartTLS (\`-ZZ\`) | *(unset)* | Temporary CA not in Keychain | ${BEFORE_STARTTLS_EXIT} | \`${BEFORE_STARTTLS_ERR:-none}\` |
+          | 4a (before trust) | LDAPS (\`ldaps://\`) | *(unset)* | Temporary CA not in Keychain | ${BEFORE_LDAPS_EXIT} | \`${BEFORE_LDAPS_ERR:-none}\` |
+          | 4c (after trust) | StartTLS (\`-ZZ\`) | *(unset)* | Temporary CA added as \`trustRoot\` in \`System.keychain\` | ${AFTER_STARTTLS_EXIT} | \`${AFTER_STARTTLS_ERR:-none}\` |
+          | 4c (after trust) | LDAPS (\`ldaps://\`) | *(unset)* | Temporary CA added as \`trustRoot\` in \`System.keychain\` | ${AFTER_LDAPS_EXIT} | \`${AFTER_LDAPS_ERR:-none}\` |
+          | 4c (after trust, \`LDAPNOINIT=1\`) | StartTLS (\`-ZZ\`) | \`1\` | Temporary CA added as \`trustRoot\` in \`System.keychain\` | ${AFTER_NOINIT_STARTTLS_EXIT} | \`${AFTER_NOINIT_STARTTLS_ERR:-none}\` |
+          | 4d (after removal) | StartTLS (\`-ZZ\`) | *(unset)* | Temporary CA removed from \`System.keychain\` | ${REMOVED_STARTTLS_EXIT} | \`${REMOVED_STARTTLS_ERR:-none}\` |
+          | 4d (after removal) | LDAPS (\`ldaps://\`) | *(unset)* | Temporary CA removed from \`System.keychain\` | ${REMOVED_LDAPS_EXIT} | \`${REMOVED_LDAPS_ERR:-none}\` |
 
           - **Keychain trust works:** ${KEYCHAIN_WORKS}
           - **\`LDAPTLS_CACERT\` works:** ${CACERT_WORKS}

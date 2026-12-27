@@ -207,7 +207,7 @@ jobs:
           index           objectClass eq
           EOF
 
-          "$SLAPD_BIN" -Tt -f "$SLAPD_CONF"
+          "$SLAPD_BIN" -Tt -u -f "$SLAPD_CONF"
           "$SLAPD_BIN" -f "$SLAPD_CONF" -h "ldap://127.0.0.1:3389/ ldaps://127.0.0.1:3636/"
 
           # Wait for slapd to accept connections.

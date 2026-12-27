@@ -15,7 +15,6 @@ jobs:
   macos-tool-check:
     name: Apple OpenLDAP Tool & Keychain Check
     runs-on: macos-15
-    timeout-minutes: 15
     env:
       LDAP_TEST_URL: ldap://127.0.0.1:3389
       LDAPS_TEST_URL: ldaps://127.0.0.1:3636
@@ -27,6 +26,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Install Homebrew OpenLDAP (for throwaway slapd only)
+        timeout-minutes: 10
         run: |
           set -euo pipefail
           HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install openldap
@@ -39,6 +39,7 @@ jobs:
           echo "Found slapd at ${SLAPD_BIN}"
 
       - name: Verify /usr/bin tools are Apple builds
+        timeout-minutes: 2
         run: |
           set -euo pipefail
           BREW_PREFIX="$(brew --prefix)"
@@ -63,6 +64,7 @@ jobs:
           /usr/bin/ldapsearch -VV 2>&1 || true
 
       - name: Start throwaway slapd, run check-tools.sh, and test System Keychain trust
+        timeout-minutes: 10
         run: |
           set -euo pipefail
 

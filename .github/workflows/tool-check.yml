@@ -1,0 +1,383 @@
+name: macOS Tool Check
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'scripts/check-tools.sh'
+      - 'fixtures/seed.ldif'
+      - '.github/workflows/tool-check.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  macos-tool-check:
+    name: Apple OpenLDAP Tool & Keychain Check
+    runs-on: macos-15
+    timeout-minutes: 15
+    env:
+      LDAP_TEST_URL: ldap://127.0.0.1:3389
+      LDAPS_TEST_URL: ldaps://127.0.0.1:3636
+      LDAP_TEST_BASE_DN: dc=example,dc=com
+      LDAP_TEST_BIND_DN: cn=admin,dc=example,dc=com
+      LDAP_TEST_PASSWORD: admin
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Homebrew OpenLDAP (for throwaway slapd only)
+        run: |
+          set -euo pipefail
+          HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install openldap
+          OPENLDAP_PREFIX="$(brew --prefix openldap)"
+          SLAPD_BIN="${OPENLDAP_PREFIX}/libexec/slapd"
+          if [[ ! -x "$SLAPD_BIN" ]]; then
+            echo "::error::slapd binary not found at ${SLAPD_BIN} in Homebrew openldap formula. Stopping without trying another source." >&2
+            exit 1
+          fi
+          echo "Found slapd at ${SLAPD_BIN}"
+
+      - name: Verify /usr/bin tools are Apple builds
+        run: |
+          set -euo pipefail
+          BREW_PREFIX="$(brew --prefix)"
+          for tool in /usr/bin/ldapsearch /usr/bin/ldapmodify /usr/bin/ldapwhoami; do
+            if [[ ! -x "$tool" ]]; then
+              echo "::error::Missing Apple LDAP tool at ${tool}" >&2
+              exit 1
+            fi
+            libs="$(otool -L "$tool")"
+            echo "=== otool -L ${tool} ==="
+            echo "$libs"
+            if printf '%s\n' "$libs" | grep -Fq "$BREW_PREFIX"; then
+              echo "::error::${tool} unexpectedly links against Homebrew (${BREW_PREFIX})" >&2
+              exit 1
+            fi
+            if ! printf '%s\n' "$libs" | grep -Fq "/System/Library/Frameworks/LDAP.framework"; then
+              echo "::error::${tool} does not link against Apple's /System/Library/Frameworks/LDAP.framework" >&2
+              exit 1
+            fi
+          done
+          echo "=== /usr/bin/ldapsearch -VV ==="
+          /usr/bin/ldapsearch -VV 2>&1 || true
+
+      - name: Start throwaway slapd, run check-tools.sh, and test System Keychain trust
+        run: |
+          set -euo pipefail
+
+          OPENLDAP_PREFIX="$(brew --prefix openldap)"
+          BREW_PREFIX="$(brew --prefix)"
+          SLAPD_BIN="${OPENLDAP_PREFIX}/libexec/slapd"
+
+          if [[ -f "${OPENLDAP_PREFIX}/etc/openldap/schema/core.schema" ]]; then
+            SCHEMA_DIR="${OPENLDAP_PREFIX}/etc/openldap/schema"
+          elif [[ -f "${BREW_PREFIX}/etc/openldap/schema/core.schema" ]]; then
+            SCHEMA_DIR="${BREW_PREFIX}/etc/openldap/schema"
+          else
+            echo "::error::Could not locate OpenLDAP schema directory under ${OPENLDAP_PREFIX} or ${BREW_PREFIX}" >&2
+            exit 1
+          fi
+
+          umask 077
+          WORK_DIR="$(mktemp -d "${RUNNER_TEMP:-/tmp}/ldapeek-slapd.XXXXXX")"
+          chmod 700 "$WORK_DIR"
+          mkdir -p "$WORK_DIR/data" "$WORK_DIR/certs"
+
+          CA_FILE="$WORK_DIR/certs/ca.crt"
+          KEYCHAIN_CA_INSTALLED=0
+
+          cleanup() {
+            set +e
+            if [[ "$KEYCHAIN_CA_INSTALLED" -eq 1 ]]; then
+              sudo security remove-trusted-cert -d "$CA_FILE" >/dev/null 2>&1
+              sudo security delete-certificate -c "LDAPeek Local Test CA" /Library/Keychains/System.keychain >/dev/null 2>&1
+            fi
+            if [[ -f "$WORK_DIR/slapd.pid" ]]; then
+              slapd_pid="$(cat "$WORK_DIR/slapd.pid" 2>/dev/null || true)"
+              if [[ -n "$slapd_pid" ]]; then
+                kill "$slapd_pid" >/dev/null 2>&1 || true
+              fi
+            fi
+            rm -rf "$WORK_DIR"
+          }
+          trap cleanup EXIT
+
+          # Generate temporary CA and server certificate for localhost and 127.0.0.1.
+          cat > "$WORK_DIR/certs/ca.cnf" <<'EOF'
+          [req]
+          distinguished_name = dn
+          x509_extensions = v3_ca
+          prompt = no
+
+          [dn]
+          O = Example Inc.
+          CN = LDAPeek Local Test CA
+
+          [v3_ca]
+          subjectKeyIdentifier = hash
+          authorityKeyIdentifier = keyid:always,issuer
+          basicConstraints = critical, CA:true
+          keyUsage = critical, keyCertSign, cRLSign
+          EOF
+
+          cat > "$WORK_DIR/certs/server.cnf" <<'EOF'
+          [req]
+          distinguished_name = dn
+          prompt = no
+
+          [dn]
+          O = Example Inc.
+          CN = 127.0.0.1
+          EOF
+
+          cat > "$WORK_DIR/certs/server_ext.cnf" <<'EOF'
+          basicConstraints = critical, CA:false
+          keyUsage = critical, digitalSignature, keyEncipherment
+          extendedKeyUsage = serverAuth
+          subjectAltName = DNS:localhost, IP:127.0.0.1
+          EOF
+
+          /usr/bin/openssl req -x509 -newkey rsa:2048 -nodes -sha256 -days 30 \
+            -keyout "$WORK_DIR/certs/ca.key" \
+            -out "$CA_FILE" \
+            -config "$WORK_DIR/certs/ca.cnf" >/dev/null 2>&1
+
+          /usr/bin/openssl req -newkey rsa:2048 -nodes -sha256 \
+            -keyout "$WORK_DIR/certs/ldap.key" \
+            -out "$WORK_DIR/certs/ldap.csr" \
+            -config "$WORK_DIR/certs/server.cnf" >/dev/null 2>&1
+
+          /usr/bin/openssl x509 -req -sha256 -days 30 \
+            -in "$WORK_DIR/certs/ldap.csr" \
+            -CA "$CA_FILE" \
+            -CAkey "$WORK_DIR/certs/ca.key" \
+            -CAcreateserial \
+            -out "$WORK_DIR/certs/ldap.crt" \
+            -extfile "$WORK_DIR/certs/server_ext.cnf" >/dev/null 2>&1
+
+          chmod 600 "$WORK_DIR/certs/ldap.key" "$WORK_DIR/certs/ca.key"
+          chmod 644 "$CA_FILE" "$WORK_DIR/certs/ldap.crt"
+
+          # Generate SSHA rootpw hash without passing password on any command line.
+          ROOTPW_HASH="$(python3 - <<'PY'
+          import base64, hashlib, os
+          pw = os.environ["LDAP_TEST_PASSWORD"].encode("utf-8")
+          salt = os.urandom(8)
+          digest = hashlib.sha1(pw + salt).digest()
+          print("{SSHA}" + base64.b64encode(digest + salt).decode("ascii"))
+          PY
+          )"
+
+          MODULE_LINES=""
+          if [[ -f "${OPENLDAP_PREFIX}/libexec/openldap/back_mdb.so" || -f "${OPENLDAP_PREFIX}/libexec/openldap/back_mdb.la" ]]; then
+            MODULE_LINES="modulepath ${OPENLDAP_PREFIX}/libexec/openldap"$'\n'"moduleload back_mdb"
+          fi
+
+          SLAPD_CONF="$WORK_DIR/slapd.conf"
+          cat > "$SLAPD_CONF" <<EOF
+          include         ${SCHEMA_DIR}/core.schema
+          include         ${SCHEMA_DIR}/cosine.schema
+          include         ${SCHEMA_DIR}/inetorgperson.schema
+
+          pidfile         ${WORK_DIR}/slapd.pid
+          argsfile        ${WORK_DIR}/slapd.args
+          ${MODULE_LINES}
+
+          TLSCACertificateFile    ${CA_FILE}
+          TLSCertificateFile      ${WORK_DIR}/certs/ldap.crt
+          TLSCertificateKeyFile   ${WORK_DIR}/certs/ldap.key
+          TLSVerifyClient         never
+
+          sizelimit       5000
+
+          access to *
+              by dn.exact="cn=admin,dc=example,dc=com" write
+              by * read
+
+          database        mdb
+          maxsize         104857600
+          suffix          "dc=example,dc=com"
+          rootdn          "cn=admin,dc=example,dc=com"
+          rootpw          ${ROOTPW_HASH}
+          directory       ${WORK_DIR}/data
+          index           objectClass eq
+          EOF
+
+          "$SLAPD_BIN" -Tt -f "$SLAPD_CONF"
+          "$SLAPD_BIN" -f "$SLAPD_CONF" -h "ldap://127.0.0.1:3389/ ldaps://127.0.0.1:3636/"
+
+          # Wait for slapd to accept connections.
+          ready=0
+          for _ in $(seq 1 30); do
+            if /usr/bin/ldapsearch -H "$LDAP_TEST_URL" -x -LLL -b "" -s base "(objectClass=*)" namingContexts >/dev/null 2>&1; then
+              ready=1
+              break
+            fi
+            sleep 1
+          done
+          if [[ "$ready" -ne 1 ]]; then
+            echo "::error::Throwaway slapd failed to become reachable at ${LDAP_TEST_URL}" >&2
+            exit 1
+          fi
+
+          PW_FILE="$WORK_DIR/pw"
+          printf '%s' "$LDAP_TEST_PASSWORD" > "$PW_FILE"
+          chmod 600 "$PW_FILE"
+
+          BASE_LDIF="$WORK_DIR/base.ldif"
+          cat > "$BASE_LDIF" <<'EOF'
+          dn: dc=example,dc=com
+          objectClass: top
+          objectClass: dcObject
+          objectClass: organization
+          dc: example
+          o: Example Inc.
+          EOF
+
+          # Create base entry, then load fixtures/seed.ldif using Apple's /usr/bin/ldapmodify.
+          /usr/bin/ldapmodify -a -H "$LDAP_TEST_URL" -x -D "$LDAP_TEST_BIND_DN" -y "$PW_FILE" -f "$BASE_LDIF" >/dev/null
+          /usr/bin/ldapmodify -a -H "$LDAP_TEST_URL" -x -D "$LDAP_TEST_BIND_DN" -y "$PW_FILE" -f fixtures/seed.ldif >/dev/null
+
+          # Verify seeded entry counts (fail job if seed did not load completely).
+          people_count="$(/usr/bin/ldapsearch -H "$LDAP_TEST_URL" -x -D "$LDAP_TEST_BIND_DN" -y "$PW_FILE" \
+            -LLL -b "ou=People,dc=example,dc=com" -s one "(objectClass=*)" 1.1 | grep -c '^dn:' || true)"
+          groups_count="$(/usr/bin/ldapsearch -H "$LDAP_TEST_URL" -x -D "$LDAP_TEST_BIND_DN" -y "$PW_FILE" \
+            -LLL -b "ou=Groups,dc=example,dc=com" -s one "(objectClass=*)" 1.1 | grep -c '^dn:' || true)"
+          bulk_count="$(/usr/bin/ldapsearch -H "$LDAP_TEST_URL" -x -D "$LDAP_TEST_BIND_DN" -y "$PW_FILE" \
+            -LLL -b "ou=Bulk,dc=example,dc=com" -s one "(objectClass=*)" 1.1 | grep -c '^dn:' || true)"
+          if [[ "$people_count" -ne 3 || "$groups_count" -ne 2 || "$bulk_count" -ne 1200 ]]; then
+            echo "::error::Unexpected seed counts: ou=People=${people_count}, ou=Groups=${groups_count}, ou=Bulk=${bulk_count}" >&2
+            exit 1
+          fi
+
+          REPORT_PATH="${RUNNER_TEMP:-/tmp}/tool-check-report.md"
+
+          # Run check-tools.sh explicitly against Apple's /usr/bin tools and the temporary CA.
+          ./scripts/check-tools.sh \
+            --tool-dir /usr/bin \
+            --url "$LDAP_TEST_URL" \
+            --ldaps-url "$LDAPS_TEST_URL" \
+            --base-dn "$LDAP_TEST_BASE_DN" \
+            --bind-dn "$LDAP_TEST_BIND_DN" \
+            --ca-file "$CA_FILE" > "$REPORT_PATH"
+
+          # Real System Keychain trust test (runner-only).
+          one_line() {
+            tr '\r\n' '  ' | sed -e 's/[[:space:]]\{1,\}/ /g' -e 's/^ //' -e 's/ $//' -e "s|${WORK_DIR}|<tmp>|g"
+          }
+
+          run_no_ca() {
+            local url="$1"
+            shift
+            local err_file="$WORK_DIR/kc.err"
+            : > "$err_file"
+            set +e
+            env -i \
+              PATH=/usr/bin:/bin \
+              HOME="$WORK_DIR" \
+              USER=ldapeek-check \
+              LDAPTLS_REQCERT=demand \
+              /usr/bin/ldapsearch -H "$url" "$@" -x -LLL -b "" -s base "(objectClass=*)" namingContexts >/dev/null 2>"$err_file"
+            KC_EXIT=$?
+            set -e
+            KC_ERR="$(one_line < "$err_file")"
+          }
+
+          # 4a. Before adding CA to System.keychain (REQCERT=demand, no LDAPTLS_CACERT)
+          run_no_ca "$LDAP_TEST_URL" -ZZ
+          BEFORE_STARTTLS_EXIT=$KC_EXIT
+          BEFORE_STARTTLS_ERR="$KC_ERR"
+
+          run_no_ca "$LDAPS_TEST_URL"
+          BEFORE_LDAPS_EXIT=$KC_EXIT
+          BEFORE_LDAPS_ERR="$KC_ERR"
+
+          # 4b. Add temporary CA to the runner's System keychain as a trusted root
+          sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain "$CA_FILE"
+          KEYCHAIN_CA_INSTALLED=1
+
+          # 4c. Repeat the exact same two commands (REQCERT=demand, no LDAPTLS_CACERT)
+          run_no_ca "$LDAP_TEST_URL" -ZZ
+          AFTER_STARTTLS_EXIT=$KC_EXIT
+          AFTER_STARTTLS_ERR="$KC_ERR"
+
+          run_no_ca "$LDAPS_TEST_URL"
+          AFTER_LDAPS_EXIT=$KC_EXIT
+          AFTER_LDAPS_ERR="$KC_ERR"
+
+          # 4d. Remove the temporary CA from System.keychain
+          sudo security remove-trusted-cert -d "$CA_FILE"
+          sudo security delete-certificate -c "LDAPeek Local Test CA" /Library/Keychains/System.keychain
+          KEYCHAIN_CA_INSTALLED=0
+
+          # Verify removal took effect
+          run_no_ca "$LDAP_TEST_URL" -ZZ
+          REMOVED_STARTTLS_EXIT=$KC_EXIT
+          REMOVED_STARTTLS_ERR="$KC_ERR"
+
+          # Inspect whether LDAPTLS_CACERT succeeded in check-tools.sh report
+          CACERT_STARTTLS_OK=0
+          CACERT_LDAPS_OK=0
+          if grep -Fq '| Custom CA file via env | StartTLS (`-ZZ`) | *(unset)* | `demand` | `<ca-file>` | 0 |' "$REPORT_PATH"; then
+            CACERT_STARTTLS_OK=1
+          fi
+          if grep -Fq '| Custom CA file via env | LDAPS (`ldaps://`) | *(unset)* | `demand` | `<ca-file>` | 0 |' "$REPORT_PATH"; then
+            CACERT_LDAPS_OK=1
+          fi
+
+          KEYCHAIN_WORKS="no"
+          if [[ "$BEFORE_STARTTLS_EXIT" -ne 0 && "$BEFORE_LDAPS_EXIT" -ne 0 && "$AFTER_STARTTLS_EXIT" -eq 0 && "$AFTER_LDAPS_EXIT" -eq 0 ]]; then
+            KEYCHAIN_WORKS="yes"
+          fi
+
+          CACERT_WORKS="no"
+          if [[ "$CACERT_STARTTLS_OK" -eq 1 && "$CACERT_LDAPS_OK" -eq 1 ]]; then
+            CACERT_WORKS="yes"
+          fi
+
+          if [[ "$KEYCHAIN_WORKS" == "yes" && "$CACERT_WORKS" == "yes" ]]; then
+            TRUST_CONCLUSION="Both macOS System Keychain trust and \`LDAPTLS_CACERT\` work with Apple's \`/usr/bin/ldapsearch\` over StartTLS and LDAPS."
+          elif [[ "$KEYCHAIN_WORKS" == "yes" && "$CACERT_WORKS" == "no" ]]; then
+            TRUST_CONCLUSION="macOS System Keychain trust works over StartTLS and LDAPS, while \`LDAPTLS_CACERT\` does NOT work on its own."
+          elif [[ "$KEYCHAIN_WORKS" == "no" && "$CACERT_WORKS" == "yes" ]]; then
+            TRUST_CONCLUSION="\`LDAPTLS_CACERT\` works over StartTLS and LDAPS, while adding the CA to the macOS System Keychain did NOT make \`/usr/bin/ldapsearch\` trust it."
+          else
+            TRUST_CONCLUSION="Neither macOS System Keychain trust nor \`LDAPTLS_CACERT\` succeeded across both StartTLS and LDAPS (see exit codes above)."
+          fi
+
+          cat >> "$REPORT_PATH" <<EOF
+
+          ## macOS System Keychain Trust Check (Runner-Only)
+
+          All rows below ran \`/usr/bin/ldapsearch\` with \`LDAPTLS_REQCERT=demand\` and **no** \`LDAPTLS_CACERT\`:
+
+          | Step | Protocol | System Keychain State | Exit Code | stderr |
+          | --- | --- | --- | --- | --- |
+          | 4a (before trust) | StartTLS (\`-ZZ\`) | Temporary CA not in Keychain | ${BEFORE_STARTTLS_EXIT} | \`${BEFORE_STARTTLS_ERR:-none}\` |
+          | 4a (before trust) | LDAPS (\`ldaps://\`) | Temporary CA not in Keychain | ${BEFORE_LDAPS_EXIT} | \`${BEFORE_LDAPS_ERR:-none}\` |
+          | 4c (after trust) | StartTLS (\`-ZZ\`) | Temporary CA added as \`trustRoot\` in \`System.keychain\` | ${AFTER_STARTTLS_EXIT} | \`${AFTER_STARTTLS_ERR:-none}\` |
+          | 4c (after trust) | LDAPS (\`ldaps://\`) | Temporary CA added as \`trustRoot\` in \`System.keychain\` | ${AFTER_LDAPS_EXIT} | \`${AFTER_LDAPS_ERR:-none}\` |
+          | 4d (after removal) | StartTLS (\`-ZZ\`) | Temporary CA removed from \`System.keychain\` | ${REMOVED_STARTTLS_EXIT} | \`${REMOVED_STARTTLS_ERR:-none}\` |
+
+          - **Keychain trust works:** ${KEYCHAIN_WORKS}
+          - **\`LDAPTLS_CACERT\` works:** ${CACERT_WORKS}
+          - **Conclusion:** ${TRUST_CONCLUSION}
+          EOF
+
+          # Strip leading indentation from appended heredoc if any and verify non-empty report.
+          if [[ ! -s "$REPORT_PATH" ]]; then
+            echo "::error::Tool check report was not produced at ${REPORT_PATH}" >&2
+            exit 1
+          fi
+
+          echo "==================== START TOOL CHECK REPORT ===================="
+          cat "$REPORT_PATH"
+          echo "===================== END TOOL CHECK REPORT ====================="
+
+      - name: Upload tool-check report artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-tool-check-report
+          path: ${{ runner.temp }}/tool-check-report.md
+          if-no-files-found: error

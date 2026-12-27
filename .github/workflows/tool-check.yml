@@ -88,13 +88,25 @@ jobs:
           mkdir -p "$WORK_DIR/data" "$WORK_DIR/certs"
 
           CA_FILE="$WORK_DIR/certs/ca.crt"
+          CA_SHA1=""
           KEYCHAIN_CA_INSTALLED=0
+
+          run_with_timeout() {
+            local seconds="$1"
+            shift
+            python3 - "$seconds" "$@" <<'PY'
+          import subprocess, sys
+          timeout_s = int(sys.argv[1])
+          cmd = sys.argv[2:]
+          proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, timeout=timeout_s)
+          sys.exit(proc.returncode)
+          PY
+          }
 
           cleanup() {
             set +e
-            if [[ "$KEYCHAIN_CA_INSTALLED" -eq 1 ]]; then
-              sudo security remove-trusted-cert -d "$CA_FILE" >/dev/null 2>&1
-              sudo security delete-certificate -c "LDAPeek Local Test CA" /Library/Keychains/System.keychain >/dev/null 2>&1
+            if [[ "$KEYCHAIN_CA_INSTALLED" -eq 1 && -n "$CA_SHA1" ]]; then
+              run_with_timeout 15 sudo security delete-certificate -Z "$CA_SHA1" -t /Library/Keychains/System.keychain >/dev/null 2>&1 || true
             fi
             if [[ -f "$WORK_DIR/slapd.pid" ]]; then
               slapd_pid="$(cat "$WORK_DIR/slapd.pid" 2>/dev/null || true)"
@@ -106,7 +118,7 @@ jobs:
           }
           trap cleanup EXIT
 
-          # Generate temporary CA and server certificate for localhost and 127.0.0.1.
+          echo "[tool-check] Generating temporary CA and server certificates..."
           cat > "$WORK_DIR/certs/ca.cnf" <<'EOF'
           [req]
           distinguished_name = dn
@@ -161,6 +173,7 @@ jobs:
 
           chmod 600 "$WORK_DIR/certs/ldap.key" "$WORK_DIR/certs/ca.key"
           chmod 644 "$CA_FILE" "$WORK_DIR/certs/ldap.crt"
+          CA_SHA1="$(/usr/bin/openssl x509 -in "$CA_FILE" -noout -fingerprint -sha1 | cut -d= -f2 | tr -d ':')"
 
           # Generate SSHA rootpw hash without passing password on any command line.
           ROOTPW_HASH="$(python3 - <<'PY'
@@ -207,13 +220,14 @@ jobs:
           index           objectClass eq
           EOF
 
+          echo "[tool-check] Validating slapd.conf and starting throwaway slapd..."
           "$SLAPD_BIN" -Tt -u -f "$SLAPD_CONF"
-          "$SLAPD_BIN" -f "$SLAPD_CONF" -h "ldap://127.0.0.1:3389/ ldaps://127.0.0.1:3636/"
+          "$SLAPD_BIN" -f "$SLAPD_CONF" -h "ldap://127.0.0.1:3389/ ldaps://127.0.0.1:3636/" </dev/null >"$WORK_DIR/slapd.log" 2>&1
 
           # Wait for slapd to accept connections.
           ready=0
           for _ in $(seq 1 30); do
-            if /usr/bin/ldapsearch -H "$LDAP_TEST_URL" -x -LLL -b "" -s base "(objectClass=*)" namingContexts >/dev/null 2>&1; then
+            if /usr/bin/ldapsearch -H "$LDAP_TEST_URL" -x -LLL -b "" -s base "(objectClass=*)" namingContexts </dev/null >/dev/null 2>&1; then
               ready=1
               break
             fi
@@ -221,6 +235,7 @@ jobs:
           done
           if [[ "$ready" -ne 1 ]]; then
             echo "::error::Throwaway slapd failed to become reachable at ${LDAP_TEST_URL}" >&2
+            cat "$WORK_DIR/slapd.log" >&2 || true
             exit 1
           fi
 
@@ -238,25 +253,26 @@ jobs:
           o: Example Inc.
           EOF
 
-          # Create base entry, then load fixtures/seed.ldif using Apple's /usr/bin/ldapmodify.
-          /usr/bin/ldapmodify -a -H "$LDAP_TEST_URL" -x -D "$LDAP_TEST_BIND_DN" -y "$PW_FILE" -f "$BASE_LDIF" >/dev/null
-          /usr/bin/ldapmodify -a -H "$LDAP_TEST_URL" -x -D "$LDAP_TEST_BIND_DN" -y "$PW_FILE" -f fixtures/seed.ldif >/dev/null
+          echo "[tool-check] Loading base entry and fixtures/seed.ldif..."
+          /usr/bin/ldapmodify -a -H "$LDAP_TEST_URL" -x -D "$LDAP_TEST_BIND_DN" -y "$PW_FILE" -f "$BASE_LDIF" </dev/null >/dev/null
+          /usr/bin/ldapmodify -a -H "$LDAP_TEST_URL" -x -D "$LDAP_TEST_BIND_DN" -y "$PW_FILE" -f fixtures/seed.ldif </dev/null >/dev/null
 
           # Verify seeded entry counts (fail job if seed did not load completely).
           people_count="$(/usr/bin/ldapsearch -H "$LDAP_TEST_URL" -x -D "$LDAP_TEST_BIND_DN" -y "$PW_FILE" \
-            -LLL -b "ou=People,dc=example,dc=com" -s one "(objectClass=*)" 1.1 | grep -c '^dn:' || true)"
+            -LLL -b "ou=People,dc=example,dc=com" -s one "(objectClass=*)" 1.1 </dev/null | grep -c '^dn:' || true)"
           groups_count="$(/usr/bin/ldapsearch -H "$LDAP_TEST_URL" -x -D "$LDAP_TEST_BIND_DN" -y "$PW_FILE" \
-            -LLL -b "ou=Groups,dc=example,dc=com" -s one "(objectClass=*)" 1.1 | grep -c '^dn:' || true)"
+            -LLL -b "ou=Groups,dc=example,dc=com" -s one "(objectClass=*)" 1.1 </dev/null | grep -c '^dn:' || true)"
           bulk_count="$(/usr/bin/ldapsearch -H "$LDAP_TEST_URL" -x -D "$LDAP_TEST_BIND_DN" -y "$PW_FILE" \
-            -LLL -b "ou=Bulk,dc=example,dc=com" -s one "(objectClass=*)" 1.1 | grep -c '^dn:' || true)"
+            -LLL -b "ou=Bulk,dc=example,dc=com" -s one "(objectClass=*)" 1.1 </dev/null | grep -c '^dn:' || true)"
           if [[ "$people_count" -ne 3 || "$groups_count" -ne 2 || "$bulk_count" -ne 1200 ]]; then
             echo "::error::Unexpected seed counts: ou=People=${people_count}, ou=Groups=${groups_count}, ou=Bulk=${bulk_count}" >&2
             exit 1
           fi
+          echo "[tool-check] Seed verified: ou=People=${people_count}, ou=Groups=${groups_count}, ou=Bulk=${bulk_count}"
 
           REPORT_PATH="${RUNNER_TEMP:-/tmp}/tool-check-report.md"
 
-          # Run check-tools.sh explicitly against Apple's /usr/bin tools and the temporary CA.
+          echo "[tool-check] Running scripts/check-tools.sh..."
           ./scripts/check-tools.sh \
             --tool-dir /usr/bin \
             --url "$LDAP_TEST_URL" \
@@ -264,6 +280,8 @@ jobs:
             --base-dn "$LDAP_TEST_BASE_DN" \
             --bind-dn "$LDAP_TEST_BIND_DN" \
             --ca-file "$CA_FILE" > "$REPORT_PATH"
+          echo "[tool-check] scripts/check-tools.sh completed:"
+          cat "$REPORT_PATH"
 
           # Real System Keychain trust test (runner-only).
           one_line() {
@@ -281,13 +299,13 @@ jobs:
               HOME="$WORK_DIR" \
               USER=ldapeek-check \
               LDAPTLS_REQCERT=demand \
-              /usr/bin/ldapsearch -H "$url" "$@" -x -LLL -b "" -s base "(objectClass=*)" namingContexts >/dev/null 2>"$err_file"
+              /usr/bin/ldapsearch -H "$url" "$@" -x -LLL -b "" -s base "(objectClass=*)" namingContexts </dev/null >/dev/null 2>"$err_file"
             KC_EXIT=$?
             set -e
             KC_ERR="$(one_line < "$err_file")"
           }
 
-          # 4a. Before adding CA to System.keychain (REQCERT=demand, no LDAPTLS_CACERT)
+          echo "[tool-check] Step 4a: testing /usr/bin/ldapsearch before adding CA to System.keychain..."
           run_no_ca "$LDAP_TEST_URL" -ZZ
           BEFORE_STARTTLS_EXIT=$KC_EXIT
           BEFORE_STARTTLS_ERR="$KC_ERR"
@@ -296,11 +314,11 @@ jobs:
           BEFORE_LDAPS_EXIT=$KC_EXIT
           BEFORE_LDAPS_ERR="$KC_ERR"
 
-          # 4b. Add temporary CA to the runner's System keychain as a trusted root
-          sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain "$CA_FILE"
+          echo "[tool-check] Step 4b: adding temporary CA (${CA_SHA1}) to System.keychain as trustRoot..."
+          run_with_timeout 25 sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain "$CA_FILE"
           KEYCHAIN_CA_INSTALLED=1
 
-          # 4c. Repeat the exact same two commands (REQCERT=demand, no LDAPTLS_CACERT)
+          echo "[tool-check] Step 4c: repeating /usr/bin/ldapsearch after adding CA to System.keychain..."
           run_no_ca "$LDAP_TEST_URL" -ZZ
           AFTER_STARTTLS_EXIT=$KC_EXIT
           AFTER_STARTTLS_ERR="$KC_ERR"
@@ -309,9 +327,8 @@ jobs:
           AFTER_LDAPS_EXIT=$KC_EXIT
           AFTER_LDAPS_ERR="$KC_ERR"
 
-          # 4d. Remove the temporary CA from System.keychain
-          sudo security remove-trusted-cert -d "$CA_FILE"
-          sudo security delete-certificate -c "LDAPeek Local Test CA" /Library/Keychains/System.keychain
+          echo "[tool-check] Step 4d: removing temporary CA and trust settings from System.keychain..."
+          run_with_timeout 25 sudo security delete-certificate -Z "$CA_SHA1" -t /Library/Keychains/System.keychain
           KEYCHAIN_CA_INSTALLED=0
 
           # Verify removal took effect
@@ -368,7 +385,6 @@ jobs:
           - **Conclusion:** ${TRUST_CONCLUSION}
           EOF
 
-          # Strip leading indentation from appended heredoc if any and verify non-empty report.
           if [[ ! -s "$REPORT_PATH" ]]; then
             echo "::error::Tool check report was not produced at ${REPORT_PATH}" >&2
             exit 1

@@ -164,7 +164,7 @@ run_clean() {
     fi
 
     set +e
-    env -i "${env_args[@]}" "$@" >"$out_file" 2>"$err_file"
+    env -i "${env_args[@]}" "$@" </dev/null >"$out_file" 2>"$err_file"
     RUN_EXIT=$?
     set -e
 

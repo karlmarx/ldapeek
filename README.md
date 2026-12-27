@@ -29,6 +29,7 @@ swift test --skip IntegrationTests
 ## Docs
 
 - [Build plan](docs/PLAN.md)
+- [macOS OpenLDAP tool check](docs/TOOLS.md)
 - [Instructions for the coding agent](docs/AGENT_PROMPT.md)
 
 ## License

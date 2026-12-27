@@ -259,12 +259,19 @@ else
     ZZ_STATUS="Failed (exit ${ZZ_NEVER_EXIT})"
 fi
 
-# 4. Check TLS trust methods (LDAPTLS_CACERT vs LDAPTLS_REQCERT vs macOS Keychain)
+run_clean "demand" "" "$LDAPSEARCH" -H "$LDAPS_URL" -x -LLL -b "" -s base "(objectClass=*)" namingContexts
+LDAPS_DEMAND_NO_CA_EXIT=$RUN_EXIT
+LDAPS_DEMAND_NO_CA_ERR="$(printf '%s' "$RUN_STDERR" | one_line)"
+
+# 4. Check TLS trust methods (LDAPTLS_CACERT vs LDAPTLS_REQCERT, and LDAPNOINIT=1 interaction)
 TLS_CACERT_STARTTLS_EXIT="n/a"
 TLS_CACERT_STARTTLS_ERR="CA file unavailable"
 TLS_CACERT_LDAPS_EXIT="n/a"
 TLS_CACERT_LDAPS_ERR="CA file unavailable"
-KEYCHAIN_VERIFY="not macOS (security CLI absent)"
+TLS_NOINIT_CA_STARTTLS_EXIT="n/a"
+TLS_NOINIT_CA_STARTTLS_ERR="CA file unavailable"
+TLS_NOINIT_CA_LDAPS_EXIT="n/a"
+TLS_NOINIT_CA_LDAPS_ERR="CA file unavailable"
 
 if [[ -n "$CA_FILE" ]]; then
     run_clean "demand" "$CA_FILE" "$LDAPSEARCH" -H "$LDAP_URL" -ZZ -x -LLL -b "" -s base "(objectClass=*)" namingContexts
@@ -275,14 +282,13 @@ if [[ -n "$CA_FILE" ]]; then
     TLS_CACERT_LDAPS_EXIT="$RUN_EXIT"
     TLS_CACERT_LDAPS_ERR="$(printf '%s' "$RUN_STDERR" | one_line)"
 
-    if command -v security >/dev/null 2>&1; then
-        set +e
-        KC_OUT="$(security verify-cert -c "$CA_FILE" 2>&1)"
-        KC_RC=$?
-        set -e
-        KC_CLEAN="$(printf '%s' "$KC_OUT" | one_line)"
-        KEYCHAIN_VERIFY="exit ${KC_RC} (${KC_CLEAN})"
-    fi
+    RUN_WITH_NOINIT=1 run_clean "demand" "$CA_FILE" "$LDAPSEARCH" -H "$LDAP_URL" -ZZ -x -LLL -b "" -s base "(objectClass=*)" namingContexts
+    TLS_NOINIT_CA_STARTTLS_EXIT="$RUN_EXIT"
+    TLS_NOINIT_CA_STARTTLS_ERR="$(printf '%s' "$RUN_STDERR" | one_line)"
+
+    RUN_WITH_NOINIT=1 run_clean "demand" "$CA_FILE" "$LDAPSEARCH" -H "$LDAPS_URL" -x -LLL -b "" -s base "(objectClass=*)" namingContexts
+    TLS_NOINIT_CA_LDAPS_EXIT="$RUN_EXIT"
+    TLS_NOINIT_CA_LDAPS_ERR="$(printf '%s' "$RUN_STDERR" | one_line)"
 fi
 
 run_clean "never" "" "$LDAPSEARCH" -H "$LDAPS_URL" -x -LLL -b "" -s base "(objectClass=*)" namingContexts
@@ -293,9 +299,13 @@ run_clean "allow" "" "$LDAPSEARCH" -H "$LDAP_URL" -ZZ -x -LLL -b "" -s base "(ob
 TLS_ALLOW_STARTTLS_EXIT=$RUN_EXIT
 TLS_ALLOW_STARTTLS_ERR="$(printf '%s' "$RUN_STDERR" | one_line)"
 
-RUN_WITH_NOINIT=1 run_clean "never" "$CA_FILE" "$LDAPSEARCH" -H "$LDAP_URL" -ZZ -x -LLL -b "" -s base "(objectClass=*)" namingContexts
-TLS_NOINIT_EXIT=$RUN_EXIT
-TLS_NOINIT_ERR="$(printf '%s' "$RUN_STDERR" | one_line)"
+RUN_WITH_NOINIT=1 run_clean "never" "" "$LDAPSEARCH" -H "$LDAP_URL" -ZZ -x -LLL -b "" -s base "(objectClass=*)" namingContexts
+TLS_NOINIT_NEVER_STARTTLS_EXIT=$RUN_EXIT
+TLS_NOINIT_NEVER_STARTTLS_ERR="$(printf '%s' "$RUN_STDERR" | one_line)"
+
+RUN_WITH_NOINIT=1 run_clean "never" "" "$LDAPSEARCH" -H "$LDAPS_URL" -x -LLL -b "" -s base "(objectClass=*)" namingContexts
+TLS_NOINIT_NEVER_LDAPS_EXIT=$RUN_EXIT
+TLS_NOINIT_NEVER_LDAPS_ERR="$(printf '%s' "$RUN_STDERR" | one_line)"
 
 # 5. Check -Y GSSAPI -Q (Kerberos SASL flag support, read-only)
 run_clean "demand" "" "$LDAPWHOAMI" -H "$LDAP_URL" -Y GSSAPI -Q
@@ -416,19 +426,21 @@ ${LINKED_LIBS:-unavailable}
 | Network timeout | \`-o nettimeout=5\` | ${NETTIMEOUT_STATUS} | stderr: \`${NETTIMEOUT_ERR:-none}\` |
 | Local dry run | \`ldapmodify -n\` | ${DRY_STATUS} | Without \`-H\`: exit ${DRY_NOHOST_EXIT}; malformed LDIF exit: ${DRY_BAD_EXIT} (\`${DRY_BAD_ERR:-none}\`) |
 
-## TLS Trust Check (Self-Signed CA)
+## TLS Trust Check (Self-Signed CA via Environment)
 
-| Scenario | Protocol | \`LDAPTLS_REQCERT\` | \`LDAPTLS_CACERT\` | Exit Code | stderr |
-| --- | --- | --- | --- | --- | --- |
-| Untrusted self-signed cert | StartTLS (\`-ZZ\`) | \`demand\` | *(unset)* | ${ZZ_DEMAND_NO_CA_EXIT} | \`${ZZ_DEMAND_NO_CA_ERR:-none}\` |
-| Custom CA file via env | StartTLS (\`-ZZ\`) | \`demand\` | \`<ca-file>\` | ${TLS_CACERT_STARTTLS_EXIT} | \`${TLS_CACERT_STARTTLS_ERR:-none}\` |
-| Custom CA file via env | LDAPS (\`ldaps://\`) | \`demand\` | \`<ca-file>\` | ${TLS_CACERT_LDAPS_EXIT} | \`${TLS_CACERT_LDAPS_ERR:-none}\` |
-| Skip cert check (\`allow\`) | StartTLS (\`-ZZ\`) | \`allow\` | *(unset)* | ${TLS_ALLOW_STARTTLS_EXIT} | \`${TLS_ALLOW_STARTTLS_ERR:-none}\` |
-| Skip cert check (\`never\`) | StartTLS (\`-ZZ\`) | \`never\` | *(unset)* | ${ZZ_NEVER_EXIT} | \`${ZZ_NEVER_ERR:-none}\` |
-| Skip cert check (\`never\`) | LDAPS (\`ldaps://\`) | \`never\` | *(unset)* | ${TLS_NEVER_LDAPS_EXIT} | \`${TLS_NEVER_LDAPS_ERR:-none}\` |
-| With \`LDAPNOINIT=1\` set | StartTLS (\`-ZZ\`) | \`never\` | \`<ca-file>\` | ${TLS_NOINIT_EXIT} | \`${TLS_NOINIT_ERR:-none}\` |
-
-- **macOS Keychain trust check (\`security verify-cert\`):** ${KEYCHAIN_VERIFY}
+| Scenario | Protocol | \`LDAPNOINIT\` | \`LDAPTLS_REQCERT\` | \`LDAPTLS_CACERT\` | Exit Code | stderr |
+| --- | --- | --- | --- | --- | --- | --- |
+| Untrusted self-signed cert | StartTLS (\`-ZZ\`) | *(unset)* | \`demand\` | *(unset)* | ${ZZ_DEMAND_NO_CA_EXIT} | \`${ZZ_DEMAND_NO_CA_ERR:-none}\` |
+| Untrusted self-signed cert | LDAPS (\`ldaps://\`) | *(unset)* | \`demand\` | *(unset)* | ${LDAPS_DEMAND_NO_CA_EXIT} | \`${LDAPS_DEMAND_NO_CA_ERR:-none}\` |
+| Custom CA file via env | StartTLS (\`-ZZ\`) | *(unset)* | \`demand\` | \`<ca-file>\` | ${TLS_CACERT_STARTTLS_EXIT} | \`${TLS_CACERT_STARTTLS_ERR:-none}\` |
+| Custom CA file via env | LDAPS (\`ldaps://\`) | *(unset)* | \`demand\` | \`<ca-file>\` | ${TLS_CACERT_LDAPS_EXIT} | \`${TLS_CACERT_LDAPS_ERR:-none}\` |
+| Skip cert check (\`allow\`) | StartTLS (\`-ZZ\`) | *(unset)* | \`allow\` | *(unset)* | ${TLS_ALLOW_STARTTLS_EXIT} | \`${TLS_ALLOW_STARTTLS_ERR:-none}\` |
+| Skip cert check (\`never\`) | StartTLS (\`-ZZ\`) | *(unset)* | \`never\` | *(unset)* | ${ZZ_NEVER_EXIT} | \`${ZZ_NEVER_ERR:-none}\` |
+| Skip cert check (\`never\`) | LDAPS (\`ldaps://\`) | *(unset)* | \`never\` | *(unset)* | ${TLS_NEVER_LDAPS_EXIT} | \`${TLS_NEVER_LDAPS_ERR:-none}\` |
+| \`LDAPNOINIT=1\` with custom CA | StartTLS (\`-ZZ\`) | \`1\` | \`demand\` | \`<ca-file>\` | ${TLS_NOINIT_CA_STARTTLS_EXIT} | \`${TLS_NOINIT_CA_STARTTLS_ERR:-none}\` |
+| \`LDAPNOINIT=1\` with custom CA | LDAPS (\`ldaps://\`) | \`1\` | \`demand\` | \`<ca-file>\` | ${TLS_NOINIT_CA_LDAPS_EXIT} | \`${TLS_NOINIT_CA_LDAPS_ERR:-none}\` |
+| \`LDAPNOINIT=1\` with \`REQCERT=never\` | StartTLS (\`-ZZ\`) | \`1\` | \`never\` | *(unset)* | ${TLS_NOINIT_NEVER_STARTTLS_EXIT} | \`${TLS_NOINIT_NEVER_STARTTLS_ERR:-none}\` |
+| \`LDAPNOINIT=1\` with \`REQCERT=never\` | LDAPS (\`ldaps://\`) | \`1\` | \`never\` | *(unset)* | ${TLS_NOINIT_NEVER_LDAPS_EXIT} | \`${TLS_NOINIT_NEVER_LDAPS_ERR:-none}\` |
 
 ## Offline Dry-Run Check (\`ldapmodify -n\`)
 

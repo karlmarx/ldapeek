@@ -55,8 +55,9 @@ jobs:
               echo "::error::${tool} unexpectedly links against Homebrew (${BREW_PREFIX})" >&2
               exit 1
             fi
-            if ! printf '%s\n' "$libs" | grep -Fq "/System/Library/Frameworks/LDAP.framework"; then
-              echo "::error::${tool} does not link against Apple's /System/Library/Frameworks/LDAP.framework" >&2
+            if ! printf '%s\n' "$libs" | grep -Fq "/System/Library/Frameworks/Security.framework" || \
+               ! printf '%s\n' "$libs" | grep -Fq "/System/Library/Frameworks/OpenDirectory.framework"; then
+              echo "::error::${tool} does not link against Apple's Security.framework and OpenDirectory.framework" >&2
               exit 1
             fi
           done

@@ -90,6 +90,9 @@ jobs:
           CA_FILE="$WORK_DIR/certs/ca.crt"
           CA_SHA1=""
           KEYCHAIN_CA_INSTALLED=0
+          ADMIN_PLIST="/Library/Security/Trust Settings/Admin.plist"
+          ADMIN_PLIST_BAK="$WORK_DIR/Admin.plist.bak"
+          ADMIN_PLIST_EXISTED=0
 
           run_with_timeout() {
             local seconds="$1"
@@ -103,10 +106,20 @@ jobs:
           PY
           }
 
+          restore_system_keychain() {
+            run_with_timeout 15 sudo security delete-certificate -Z "$CA_SHA1" /Library/Keychains/System.keychain
+            if [[ "$ADMIN_PLIST_EXISTED" -eq 1 && -f "$ADMIN_PLIST_BAK" ]]; then
+              sudo cp -p "$ADMIN_PLIST_BAK" "$ADMIN_PLIST"
+            else
+              sudo rm -f "$ADMIN_PLIST"
+            fi
+            sudo killall -HUP trustd >/dev/null 2>&1 || true
+          }
+
           cleanup() {
             set +e
             if [[ "$KEYCHAIN_CA_INSTALLED" -eq 1 && -n "$CA_SHA1" ]]; then
-              run_with_timeout 15 sudo security delete-certificate -Z "$CA_SHA1" -t /Library/Keychains/System.keychain >/dev/null 2>&1 || true
+              restore_system_keychain >/dev/null 2>&1 || true
             fi
             if [[ -f "$WORK_DIR/slapd.pid" ]]; then
               slapd_pid="$(cat "$WORK_DIR/slapd.pid" 2>/dev/null || true)"

@@ -16,6 +16,7 @@ xcuserdata/
 
 # Never commit real directory data, profiles or secrets
 /profiles*.json
+profiles*.json
 *.ldif
 !fixtures/**/*.ldif
 !Tests/**/Fixtures/**/*.ldif
